@@ -20,20 +20,15 @@ impl CredentialStore {
 
     pub fn get_credential(&self) -> Result<Option<Credential>> {
         if let Some(keyring) = &self.keyring {
-            if let Some(credential) = keyring.get_credential()? {
+            if let Ok(Some(credential)) = keyring.get_credential() {
                 return Ok(Some(credential));
             }
 
-            // Migrate credentials from the legacy plain-text file store.
-            // TODO: this migrate-then-delete path is untested — testing it requires seams (trait or
-            // injected constructors) over KeyringStore/FileStore so a fake keyring and temp file store can be substituted; see CHANGELOG 0.4.0.
-            if let Some(credential) = self.file.get_credential()? {
-                keyring.store_credential(&credential)?;
-                if let Err(err) = self.file.delete_credential() {
-                    eprintln!(
-                        "Warning: could not remove legacy plaintext credential file: {}",
-                        err
-                    );
+            // Fallback to file store if keyring is empty or unreachable
+            if let Ok(Some(credential)) = self.file.get_credential() {
+                // Attempt migration to keyring if it succeeds
+                if keyring.store_credential(&credential).is_ok() {
+                    let _ = self.file.delete_credential();
                 }
                 return Ok(Some(credential));
             }
@@ -46,9 +41,10 @@ impl CredentialStore {
 
     pub fn store_credential(&self, credential: &Credential) -> Result<()> {
         if let Some(keyring) = &self.keyring {
-            keyring.store_credential(credential)?;
-            let _ = self.file.delete_credential();
-            return Ok(());
+            if keyring.store_credential(credential).is_ok() {
+                let _ = self.file.delete_credential();
+                return Ok(());
+            }
         }
 
         self.file.store_credential(credential)

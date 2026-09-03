@@ -28,6 +28,22 @@ You'll need an OAuth consumer first:
 
 You can also pass the consumer credentials non-interactively with `--client-id` / `--client-secret`, or via the `BITBUCKET_CLIENT_ID` and `BITBUCKET_CLIENT_SECRET` environment variables.
 
+### Headless & Remote Environments
+
+When running in a remote SSH session, container, or headless sandbox where the browser cannot redirect back to the local port:
+- You can paste the redirected URL or authorization code directly into the terminal prompt.
+- To skip starting a local callback server entirely, use the `--no-browser` flag:
+
+```bash
+bitbucket auth login --oauth --no-browser
+```
+
+You can also override the callback port if your consumer uses a specific port:
+
+```bash
+bitbucket auth login --oauth --no-browser --port 8080
+```
+
 ## Option B — API token (CI / automation)
 
 ```bash

@@ -18,6 +18,14 @@ pub enum AuthCommands {
         #[arg(long, conflicts_with = "oauth")]
         api_key: bool,
 
+        /// Use manual OAuth flow without opening a browser or starting a local callback server
+        #[arg(long, conflicts_with = "api_key")]
+        no_browser: bool,
+
+        /// OAuth callback port (defaults to 8080 or first available from 8080, 3000, 8888, 9000)
+        #[arg(long, conflicts_with = "api_key")]
+        port: Option<u16>,
+
         /// Atlassian account email / Bitbucket username (for API key authentication)
         #[arg(long, env = "BITBUCKET_EMAIL", conflicts_with = "oauth")]
         email: Option<String>,
@@ -48,6 +56,8 @@ impl AuthCommands {
             AuthCommands::Login {
                 oauth,
                 api_key,
+                no_browser,
+                port,
                 email,
                 token,
                 client_id,
@@ -59,7 +69,7 @@ impl AuthCommands {
                     oauth,
                     api_key,
                     email.is_some() || token.is_some(),
-                    client_id.is_some() || client_secret.is_some(),
+                    client_id.is_some() || client_secret.is_some() || no_browser || port.is_some(),
                 )?;
 
                 if use_api_key {
@@ -116,7 +126,13 @@ impl AuthCommands {
                     })
                     .ok_or_else(|| anyhow::anyhow!("OAuth Client Secret is required"))?;
 
-                let oauth = OAuthFlow::new(client_id, client_secret);
+                let mut oauth = OAuthFlow::new(client_id, client_secret);
+                if no_browser {
+                    oauth = oauth.with_no_browser(true);
+                }
+                if let Some(p) = port {
+                    oauth = oauth.with_port(Some(p));
+                }
                 oauth.authenticate(&auth_manager).await?;
 
                 Ok(())

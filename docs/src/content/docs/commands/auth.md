@@ -27,6 +27,8 @@ Flags for `bitbucket auth login`. Credentials can also be supplied through the e
 | --- | --- | --- |
 | `--oauth` | — | Use OAuth 2.0 authentication (interactive browser sign-in) |
 | `--api-key` | — | Use API key authentication (HTTP access token; for automation/CI) |
+| `--no-browser` | — | Use manual OAuth flow without starting local callback server |
+| `--port <PORT>` | — | OAuth callback port (defaults to 8080 or first available from preferred ports) |
 | `--email <EMAIL>` | `BITBUCKET_EMAIL` | Atlassian account email / Bitbucket username (for API key authentication) |
 | `--token <TOKEN>` | `BITBUCKET_API_TOKEN` | API key (HTTP access token; for API key authentication, implies `--api-key`) |
 | `--client-id <CLIENT_ID>` | `BITBUCKET_CLIENT_ID` | OAuth Client ID (for OAuth authentication) |
@@ -38,6 +40,12 @@ Sign in interactively with OAuth 2.0 (opens your browser):
 
 ```bash
 bitbucket auth login --oauth
+```
+
+Sign in via OAuth in a headless / remote sandbox:
+
+```bash
+bitbucket auth login --oauth --no-browser
 ```
 
 Sign in non-interactively with an API key — ideal for CI:

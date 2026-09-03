@@ -47,10 +47,83 @@ async fn async_http_client(
 const BITBUCKET_AUTH_URL: &str = "https://bitbucket.org/site/oauth2/authorize";
 const BITBUCKET_TOKEN_URL: &str = "https://bitbucket.org/site/oauth2/access_token";
 
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+use tokio::net::TcpListener as TokioTcpListener;
+
+/// Strip bracketed-paste escape markers and control characters that some
+/// terminals inject when a string is pasted, then trim surrounding whitespace.
+fn sanitize_manual_input(raw: &str) -> String {
+    raw.replace("\x1b[200~", "")
+        .replace("\x1b[201~", "")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Parse pasted redirect URL, query string, or bare authorization code.
+fn parse_manual_callback(input: &str, expected_state: &str) -> Result<AuthorizationCode> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Authorization input cannot be empty");
+    }
+
+    let parsed_url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        url::Url::parse(trimmed).ok()
+    } else if trimmed.contains('?') || trimmed.contains('&') || trimmed.contains('=') {
+        let normalized = if trimmed.starts_with('?') || trimmed.starts_with('/') {
+            format!("http://localhost{}", trimmed)
+        } else {
+            format!("http://localhost/?{}", trimmed)
+        };
+        url::Url::parse(&normalized).ok()
+    } else {
+        None
+    };
+
+    if let Some(url) = parsed_url {
+        let params: Vec<(String, String)> = url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+
+        if !params.is_empty() {
+            let has_code = params.iter().any(|(k, _)| k == "code");
+            let has_error = params.iter().any(|(k, _)| k == "error" || k == "error_description");
+            let has_state = params.iter().any(|(k, _)| k == "state");
+
+            if has_code || has_error {
+                if has_state {
+                    match interpret_callback(&params, expected_state) {
+                        CallbackOutcome::Code(code) => return Ok(AuthorizationCode::new(code)),
+                        CallbackOutcome::CsrfReject => {
+                            anyhow::bail!("CSRF token mismatch. The pasted state does not match this login session.");
+                        }
+                        CallbackOutcome::Failed(desc) => {
+                            anyhow::bail!("Authentication failed: {}", desc);
+                        }
+                    }
+                } else if let Some((_, code)) = params.iter().find(|(k, _)| k == "code") {
+                    return Ok(AuthorizationCode::new(code.clone()));
+                } else if let Some((_, err)) = params.iter().find(|(k, _)| k == "error_description") {
+                    anyhow::bail!("Authentication failed: {}", err);
+                } else if let Some((_, err)) = params.iter().find(|(k, _)| k == "error") {
+                    anyhow::bail!("Authentication failed: {}", err);
+                }
+            }
+        }
+    }
+
+    Ok(AuthorizationCode::new(trimmed.to_string()))
+}
+
 /// OAuth 2.0 authentication flow
 pub struct OAuthFlow {
     client_id: String,
     client_secret: String,
+    no_browser: bool,
+    port: Option<u16>,
 }
 
 impl OAuthFlow {
@@ -58,27 +131,61 @@ impl OAuthFlow {
         Self {
             client_id,
             client_secret,
+            no_browser: false,
+            port: None,
         }
     }
 
-    /// Try to bind to one of the preferred ports
-    fn bind_to_available_port(ports: &[u16]) -> Result<(TcpListener, u16)> {
-        for &port in ports {
-            match TcpListener::bind(format!("127.0.0.1:{}", port)) {
-                Ok(listener) => {
-                    return Ok((listener, port));
-                }
-                Err(_) => continue,
-            }
+    pub fn with_no_browser(mut self, no_browser: bool) -> Self {
+        self.no_browser = no_browser;
+        self
+    }
+
+    pub fn with_port(mut self, port: Option<u16>) -> Self {
+        self.port = port;
+        self
+    }
+
+    /// Try to bind to one of the preferred ports or the specified port
+    fn resolve_port_and_listener(&self) -> (Option<TokioTcpListener>, u16) {
+        if self.no_browser {
+            let port = self.port.unwrap_or(8080);
+            return (None, port);
         }
 
-        anyhow::bail!(
-            "Could not bind to any preferred port. Tried: {:?}\n\n\
-            Please ensure at least one of these ports is available:\n\
-            - Close any applications using these ports\n\
-            - Or use API key authentication: bitbucket auth login --api-key",
-            ports
-        )
+        if let Some(port) = self.port {
+            match TcpListener::bind(format!("127.0.0.1:{}", port)) {
+                Ok(std_listener) => {
+                    let _ = std_listener.set_nonblocking(true);
+                    match TokioTcpListener::from_std(std_listener) {
+                        Ok(tokio_listener) => (Some(tokio_listener), port),
+                        Err(_) => (None, port),
+                    }
+                }
+                Err(_) => {
+                    println!(
+                        "⚠️  Could not bind to port {}. Falling back to manual authorization.",
+                        port
+                    );
+                    (None, port)
+                }
+            }
+        } else {
+            const PREFERRED_PORTS: &[u16] = &[8080, 3000, 8888, 9000];
+            for &port in PREFERRED_PORTS {
+                if let Ok(std_listener) = TcpListener::bind(format!("127.0.0.1:{}", port)) {
+                    let _ = std_listener.set_nonblocking(true);
+                    if let Ok(tokio_listener) = TokioTcpListener::from_std(std_listener) {
+                        return (Some(tokio_listener), port);
+                    }
+                }
+            }
+            println!(
+                "⚠️  Could not bind callback server to any preferred port ({:?}). Falling back to manual authorization.",
+                PREFERRED_PORTS
+            );
+            (None, 8080)
+        }
     }
 
     /// Run the OAuth 2.0 authentication flow
@@ -87,16 +194,14 @@ impl OAuthFlow {
         println!("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
         println!();
 
-        // Use a static port for OAuth callback (required by Bitbucket)
-        // Try common ports in order: 8080, 3000, 8888, 9000
-        const PREFERRED_PORTS: &[u16] = &[8080, 3000, 8888, 9000];
-
-        let (listener, port) = Self::bind_to_available_port(PREFERRED_PORTS)
-            .context("Failed to bind callback server. Please ensure one of these ports is available: 8080, 3000, 8888, or 9000")?;
-
+        let (listener, port) = self.resolve_port_and_listener();
         let redirect_url = format!("http://127.0.0.1:{}/callback", port);
 
-        println!("📡 Callback server listening on port {}", port);
+        if listener.is_some() {
+            println!("📡 Callback server listening on port {}", port);
+        } else {
+            println!("📡 Using callback URL: {}", redirect_url);
+        }
         println!("   Make sure your OAuth consumer callback URL is set to:");
         println!("   {}", redirect_url);
         println!();
@@ -125,22 +230,34 @@ impl OAuthFlow {
             .set_pkce_challenge(pkce_challenge)
             .url();
 
-        println!("Opening browser for authentication...");
-        println!();
+        let code = if let Some(listener) = listener {
+            println!("Opening browser for authentication...");
+            println!();
 
-        // Try to open browser
-        if open::that(auth_url.as_str()).is_err() {
-            println!("Could not open browser automatically.");
+            if open::that(auth_url.as_str()).is_err() {
+                println!("Could not open browser automatically.");
+                println!("Please open this URL in your browser:");
+                println!();
+                println!("  {}", auth_url);
+                println!();
+            }
+
+            println!("Waiting for authorization...");
+            println!("(If browser redirect does not reach this terminal, paste the redirect URL or code below)");
+
+            tokio::select! {
+                res = Self::wait_for_callback(listener, &csrf_token) => res?,
+                res = Self::wait_for_manual_input(&csrf_token) => res?,
+            }
+        } else {
             println!("Please open this URL in your browser:");
             println!();
             println!("  {}", auth_url);
             println!();
-        }
+            println!("After authorizing, paste the redirect URL or authorization code below:");
 
-        println!("Waiting for authorization...");
-
-        // Wait for callback
-        let code = Self::wait_for_callback(listener, csrf_token)?;
+            Self::wait_for_manual_input(&csrf_token).await?
+        };
 
         println!("Authorization received, exchanging for token...");
 
@@ -177,28 +294,28 @@ impl OAuthFlow {
     }
 
     /// Wait for the OAuth callback and extract the authorization code
-    fn wait_for_callback(
-        listener: TcpListener,
-        expected_csrf: CsrfToken,
+    async fn wait_for_callback(
+        listener: TokioTcpListener,
+        expected_csrf: &CsrfToken,
     ) -> Result<AuthorizationCode> {
-        for stream in listener.incoming() {
-            let mut stream = match stream {
-                Ok(s) => s,
-                Err(_) => continue,
+        loop {
+            let (mut stream, _) = listener.accept().await?;
+            let mut buf = vec![0u8; 4096];
+            let n = match stream.read(&mut buf).await {
+                Ok(n) if n > 0 => n,
+                _ => continue,
             };
 
-            let mut reader = BufReader::new(&stream);
-            let mut request_line = String::new();
-            if reader.read_line(&mut request_line).is_err() {
-                continue;
-            }
-
-            // Parse the request URL
-            let Some(redirect_url) = request_line.split_whitespace().nth(1) else {
+            let request = String::from_utf8_lossy(&buf[..n]);
+            let Some(first_line) = request.lines().next() else {
                 continue;
             };
 
-            let Ok(url) = url::Url::parse(&format!("http://localhost{}", redirect_url)) else {
+            let Some(redirect_path) = first_line.split_whitespace().nth(1) else {
+                continue;
+            };
+
+            let Ok(url) = url::Url::parse(&format!("http://localhost{}", redirect_path)) else {
                 continue;
             };
 
@@ -210,11 +327,10 @@ impl OAuthFlow {
             match interpret_callback(&params, expected_csrf.secret()) {
                 CallbackOutcome::CsrfReject => {
                     let response = "HTTP/1.1 400 Bad Request\r\n\r\nCSRF token mismatch";
-                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.write_all(response.as_bytes()).await;
                     continue;
                 }
                 CallbackOutcome::Code(code) => {
-                    // Send success response
                     let response = r#"HTTP/1.1 200 OK
 Content-Type: text/html
 
@@ -226,13 +342,10 @@ Content-Type: text/html
 <p>You can close this window and return to the terminal.</p>
 </body>
 </html>"#;
-                    let _ = stream.write_all(response.as_bytes());
-
+                    let _ = stream.write_all(response.as_bytes()).await;
                     return Ok(AuthorizationCode::new(code));
                 }
                 CallbackOutcome::Failed(description) => {
-                    // No authorization code: the provider denied the request
-                    // or returned an error.
                     let response = r#"HTTP/1.1 200 OK
 Content-Type: text/html
 
@@ -244,14 +357,37 @@ Content-Type: text/html
 <p>You can close this window and return to the terminal.</p>
 </body>
 </html>"#;
-                    let _ = stream.write_all(response.as_bytes());
-
+                    let _ = stream.write_all(response.as_bytes()).await;
                     anyhow::bail!("Authentication failed: {}", description);
                 }
             }
         }
+    }
 
-        anyhow::bail!("Callback server closed unexpectedly")
+    /// Read pasted redirect URL or code from stdin
+    async fn wait_for_manual_input(expected_csrf: &CsrfToken) -> Result<AuthorizationCode> {
+        let mut reader = TokioBufReader::new(tokio::io::stdin());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let bytes_read = reader
+                .read_line(&mut line)
+                .await
+                .context("Failed to read authorization code from stdin")?;
+            if bytes_read == 0 {
+                std::future::pending::<()>().await;
+            }
+            let sanitized = sanitize_manual_input(&line);
+            if sanitized.is_empty() {
+                continue;
+            }
+            match parse_manual_callback(&sanitized, expected_csrf.secret()) {
+                Ok(code) => return Ok(code),
+                Err(e) => {
+                    eprintln!("⚠️  {}. Please try again:", e);
+                }
+            }
+        }
     }
 
     /// Refresh an expired OAuth token
@@ -354,7 +490,75 @@ fn interpret_callback(params: &[(String, String)], expected_state: &str) -> Call
 
 #[cfg(test)]
 mod tests {
-    use super::{CallbackOutcome, interpret_callback, merged_refresh_token};
+    use super::{
+        CallbackOutcome, interpret_callback, merged_refresh_token, parse_manual_callback,
+        sanitize_manual_input,
+    };
+
+    #[test]
+    fn sanitize_manual_input_cleans_token_and_escapes() {
+        assert_eq!(
+            sanitize_manual_input("\x1b[200~  https://127.0.0.1:8080/callback?code=abc123xyz  \x1b[201~\n"),
+            "https://127.0.0.1:8080/callback?code=abc123xyz"
+        );
+    }
+
+    #[test]
+    fn parse_manual_callback_full_url() {
+        let code = parse_manual_callback(
+            "http://127.0.0.1:8080/callback?code=auth_code_123&state=expected-state",
+            "expected-state",
+        )
+        .unwrap();
+        assert_eq!(code.secret(), "auth_code_123");
+    }
+
+    #[test]
+    fn parse_manual_callback_full_url_csrf_mismatch() {
+        let err = parse_manual_callback(
+            "http://127.0.0.1:8080/callback?code=auth_code_123&state=wrong-state",
+            "expected-state",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("CSRF token mismatch"));
+    }
+
+    #[test]
+    fn parse_manual_callback_full_url_with_error() {
+        let err = parse_manual_callback(
+            "http://127.0.0.1:8080/callback?error=access_denied&error_description=User+denied&state=expected-state",
+            "expected-state",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("User denied"));
+    }
+
+    #[test]
+    fn parse_manual_callback_query_string() {
+        let code = parse_manual_callback(
+            "?code=auth_code_456&state=expected-state",
+            "expected-state",
+        )
+        .unwrap();
+        assert_eq!(code.secret(), "auth_code_456");
+    }
+
+    #[test]
+    fn parse_manual_callback_query_without_leading_question_mark() {
+        let code = parse_manual_callback("code=auth_code_789", "expected-state").unwrap();
+        assert_eq!(code.secret(), "auth_code_789");
+    }
+
+    #[test]
+    fn parse_manual_callback_bare_code() {
+        let code = parse_manual_callback("bare_auth_code_xyz", "expected-state").unwrap();
+        assert_eq!(code.secret(), "bare_auth_code_xyz");
+    }
+
+    #[test]
+    fn parse_manual_callback_empty_fails() {
+        assert!(parse_manual_callback("   ", "expected-state").is_err());
+    }
 
     #[test]
     fn new_refresh_token_replaces_old_one() {
