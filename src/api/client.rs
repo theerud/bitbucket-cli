@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use reqwest::{Client, Response, StatusCode};
 use serde::de::DeserializeOwned;
 
-use crate::auth::{AuthManager, Credential, OAuthFlow};
+use crate::auth::{AuthManager, Credential, CredentialSource, OAuthFlow};
 use crate::models::Paginated;
 
 const API_BASE_URL: &str = "https://api.bitbucket.org/2.0";
@@ -33,33 +33,54 @@ impl BitbucketClient {
     /// Create a client from stored credentials, automatically refreshing if needed
     pub async fn from_stored() -> Result<Self> {
         let auth_manager = AuthManager::new()?;
-        let credential = auth_manager
-            .get_credentials()?
+        let (credential, source) = auth_manager
+            .get_credentials_with_source()?
             .context("Not authenticated. Run 'bitbucket auth login' first.")?;
 
-        // Auto-refresh if the token is expiring soon and we have everything needed
-        let credential = if credential.needs_refresh() {
+        Self::from_credential(&auth_manager, credential, source).await
+    }
+
+    pub(crate) async fn from_credential(
+        auth_manager: &AuthManager,
+        credential: Credential,
+        source: CredentialSource,
+    ) -> Result<Self> {
+        if !credential.needs_refresh() {
+            return Self::new(credential);
+        }
+
+        let _lock = auth_manager.lock_refresh().ok();
+        let (latest_cred, latest_source) = auth_manager
+            .get_credentials_with_source()
+            .ok()
+            .flatten()
+            .unwrap_or((credential, source));
+
+        let credential = if latest_cred.needs_refresh() {
             if let (
                 Credential::OAuth {
                     refresh_token: Some(refresh_token),
                     ..
                 },
                 Some((client_id, client_secret)),
-            ) = (&credential, credential.oauth_consumer_credentials())
+            ) = (&latest_cred, latest_cred.oauth_consumer_credentials())
             {
                 let flow = OAuthFlow::new(client_id.to_string(), client_secret.to_string());
-                match flow.refresh_token(&auth_manager, refresh_token).await {
+                match flow
+                    .refresh_token_in(auth_manager, refresh_token, Some(latest_source))
+                    .await
+                {
                     Ok(refreshed) => refreshed,
                     Err(e) => {
                         eprintln!("Warning: token refresh failed: {}", e);
-                        credential // Fall back to existing credential if refresh fails
+                        latest_cred
                     }
                 }
             } else {
-                credential
+                latest_cred
             }
         } else {
-            credential
+            latest_cred
         };
 
         Self::new(credential)

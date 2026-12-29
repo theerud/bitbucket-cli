@@ -38,6 +38,10 @@ pub struct Cli {
     /// Output format for command results
     #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Table)]
     pub output: OutputFormat,
+
+    /// Credential storage backend (overrides config default)
+    #[arg(long, global = true, env = "BITBUCKET_CREDENTIAL_STORE", value_enum)]
+    pub credential_store: Option<crate::config::CredentialStoreMode>,
 }
 
 /// How command results are rendered.
@@ -254,6 +258,26 @@ mod tests {
     #[test]
     fn cli_parser_is_valid() {
         super::Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn cli_parses_credential_store_modes() {
+        use clap::Parser;
+        use crate::config::CredentialStoreMode;
+
+        for (flag, expected) in [
+            ("auto", CredentialStoreMode::Auto),
+            ("keyring", CredentialStoreMode::Keyring),
+            ("file", CredentialStoreMode::File),
+        ] {
+            let cli =
+                super::Cli::try_parse_from(["bitbucket", "--credential-store", flag, "auth", "status"])
+                    .unwrap();
+            assert_eq!(cli.credential_store, Some(expected));
+        }
+
+        let cli = super::Cli::try_parse_from(["bitbucket", "auth", "status"]).unwrap();
+        assert_eq!(cli.credential_store, None);
     }
 
     #[test]

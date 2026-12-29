@@ -17,6 +17,7 @@ default_workspace = "your-workspace"
 | --- | --- |
 | `auth.username` | The authenticated account's username, set during login. |
 | `auth.default_workspace` | Workspace used when a command omits one. This is the primary default-workspace key. |
+| `auth.credential_store` | Credential backend: `auto` (default), `keyring`, or `file`. |
 | `defaults.workspace` | Legacy fallback for the default workspace, read only when `auth.default_workspace` is unset. Prefer `auth.default_workspace`. |
 
 ## Resolving the workspace
@@ -41,10 +42,12 @@ These flags are available on every command:
 | --- | --- |
 | `--workspace <name>` | Workspace to use when omitted from arguments. |
 | `--output <table\|json>` | Output format. `json` emits machine-readable output — see [Scripting with JSON](/bitbucket-cli/scripting/). |
+| `--credential-store <auto\|keyring\|file>` | Credential storage backend. Overrides `BITBUCKET_CREDENTIAL_STORE` and `auth.credential_store`. |
 
 ## Environment variables
 
 | Variable | Purpose |
 | --- | --- |
+| `BITBUCKET_CREDENTIAL_STORE` | Credential storage backend (`auto`, `keyring`, or `file`). |
 | `BITBUCKET_CLIENT_ID` / `BITBUCKET_CLIENT_SECRET` | OAuth consumer credentials for `auth login --oauth`. |
 | `BITBUCKET_EMAIL` / `BITBUCKET_API_TOKEN` | Account email and API token for `auth login --api-key`. |

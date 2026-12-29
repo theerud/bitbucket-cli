@@ -12,6 +12,7 @@ async fn main() -> Result<()> {
 
     cli::set_workspace_override(cli.workspace.clone());
     cli::set_output_format(cli.output);
+    bitbucket_cli::auth::set_credential_store_override(cli.credential_store);
 
     let result = match cli.command {
         Commands::Auth { command } => command.run().await,

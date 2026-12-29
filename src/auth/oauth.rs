@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::time::Duration;
 
-use super::{AuthManager, Credential};
+use super::{AuthManager, Credential, CredentialSource};
 
 /// Async HTTP client for OAuth2 token exchange
 async fn async_http_client(
@@ -396,6 +396,17 @@ Content-Type: text/html
         auth_manager: &AuthManager,
         refresh_token: &str,
     ) -> Result<Credential> {
+        self.refresh_token_in(auth_manager, refresh_token, None)
+            .await
+    }
+
+    /// Refresh an expired OAuth token, optionally keeping it in the source backend
+    pub async fn refresh_token_in(
+        &self,
+        auth_manager: &AuthManager,
+        refresh_token: &str,
+        target: Option<CredentialSource>,
+    ) -> Result<Credential> {
         let client = BasicClient::new(ClientId::new(self.client_id.clone()))
             .set_client_secret(ClientSecret::new(self.client_secret.clone()))
             .set_auth_uri(AuthUrl::new(BITBUCKET_AUTH_URL.to_string())?)
@@ -426,7 +437,10 @@ Content-Type: text/html
             client_secret: Some(self.client_secret.clone()),
         };
 
-        auth_manager.store_credentials(&credential)?;
+        match target {
+            Some(source) => auth_manager.store_credentials_in(&credential, source)?,
+            None => auth_manager.store_credentials(&credential)?,
+        }
 
         Ok(credential)
     }

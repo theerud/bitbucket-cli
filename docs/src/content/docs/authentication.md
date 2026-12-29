@@ -71,4 +71,19 @@ bitbucket auth logout   # remove stored credentials
 
 ## Credential storage
 
-Credentials are stored in your operating system's keyring when one is available. On systems without a keyring (for example, headless CI), they fall back to a restricted-permission file at `~/.config/bitbucket/credentials.json` (mode `0600` on Unix).
+Credentials use your operating system keyring by default (`auto` mode). When the keyring is unavailable or empty, credentials fall back to `~/.config/bitbucket/credentials.json` (mode `0600` on Unix).
+
+In `auto` mode, read commands do not migrate file credentials back into the keyring, and OAuth token refreshes write back to the same backend. Keyring operations time out after 3 seconds in headless or non-interactive sessions and after 30 seconds in interactive graphical sessions.
+
+To control the backend explicitly, set one of these options (in priority order):
+
+1. Global flag: `--credential-store <auto|keyring|file>`
+2. Environment variable: `BITBUCKET_CREDENTIAL_STORE=<auto|keyring|file>`
+3. Config file (`~/.config/bitbucket-cli/config.toml`):
+
+```toml
+[auth]
+credential_store = "file"
+```
+
+Use `file` mode in headless SSH hosts, CI, or background agents to skip keyring calls completely. Use `keyring` mode to forbid plaintext file storage.

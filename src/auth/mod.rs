@@ -115,9 +115,28 @@ impl AuthManager {
         self.store.get_credential()
     }
 
+    /// Get stored credentials together with the backend that provided them
+    pub fn get_credentials_with_source(&self) -> Result<Option<(Credential, CredentialSource)>> {
+        self.store.get_credential_with_source()
+    }
+
     /// Store credentials
     pub fn store_credentials(&self, credential: &Credential) -> Result<()> {
         self.store.store_credential(credential)
+    }
+
+    /// Store credentials targeting a specific backend when permitted by mode
+    pub fn store_credentials_in(
+        &self,
+        credential: &Credential,
+        source: CredentialSource,
+    ) -> Result<()> {
+        self.store.store_credential_in(credential, source)
+    }
+
+    /// Acquire an exclusive cross-process lock for OAuth token refresh
+    pub fn lock_refresh(&self) -> Result<RefreshLockGuard> {
+        self.store.lock_refresh()
     }
 
     /// Clear stored credentials

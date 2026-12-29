@@ -154,33 +154,36 @@ impl AuthCommands {
                 let auth_manager = AuthManager::new()?;
                 let config = Config::load()?;
 
-                if auth_manager.is_authenticated() {
+                if let Some((credential, source)) = auth_manager.get_credentials_with_source()? {
                     println!("{} Authenticated", "✓".green());
+                    println!("  {} {}", "Method:".dimmed(), credential.type_name());
 
-                    if let Ok(Some(credential)) = auth_manager.get_credentials() {
-                        println!("  {} {}", "Method:".dimmed(), credential.type_name());
+                    // Show username from credential for API keys, or config for OAuth
+                    if let Some(username) = credential.username() {
+                        println!("  {} {}", "Username:".dimmed(), username);
+                    } else if let Some(username) = config.username() {
+                        println!("  {} {}", "Username:".dimmed(), username);
+                    }
 
-                        // Show username from credential for API keys, or config for OAuth
-                        if let Some(username) = credential.username() {
-                            println!("  {} {}", "Username:".dimmed(), username);
-                        } else if let Some(username) = config.username() {
-                            println!("  {} {}", "Username:".dimmed(), username);
-                        }
-
-                        if credential.needs_refresh() {
-                            println!(
-                                "  {} {}",
-                                "Status:".dimmed(),
-                                "Token needs refresh (will auto-refresh on next use)".yellow()
-                            );
-                        }
+                    if credential.needs_refresh() {
+                        println!(
+                            "  {} {}",
+                            "Status:".dimmed(),
+                            "Token needs refresh (will auto-refresh on next use)".yellow()
+                        );
                     }
 
                     if let Some(workspace) = config.default_workspace() {
                         println!("  {} {}", "Workspace:".dimmed(), workspace);
                     }
 
-                    match crate::api::BitbucketClient::from_stored().await {
+                    match crate::api::BitbucketClient::from_credential(
+                        &auth_manager,
+                        credential,
+                        source,
+                    )
+                    .await
+                    {
                         Ok(client) => match client.get::<serde_json::Value>("/user").await {
                             Ok(user) => {
                                 if let Some(display_name) = user.get("display_name") {

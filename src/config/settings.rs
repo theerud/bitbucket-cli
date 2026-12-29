@@ -112,10 +112,37 @@ pub struct Config {
     pub defaults: DefaultsConfig,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum CredentialStoreMode {
+    #[default]
+    Auto,
+    Keyring,
+    File,
+}
+
+impl std::str::FromStr for CredentialStoreMode {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "keyring" => Ok(Self::Keyring),
+            "file" => Ok(Self::File),
+            other => anyhow::bail!(
+                "Invalid credential store mode '{}'. Expected one of: auto, keyring, file",
+                other
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AuthConfig {
     pub username: Option<String>,
     pub default_workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_store: Option<CredentialStoreMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -222,6 +249,16 @@ impl Config {
             .or(self.defaults.workspace.as_deref())
     }
 
+    /// Get the preferred credential storage backend
+    pub fn credential_store(&self) -> Option<CredentialStoreMode> {
+        self.auth.credential_store
+    }
+
+    /// Set the preferred credential storage backend
+    pub fn set_credential_store(&mut self, mode: CredentialStoreMode) {
+        self.auth.credential_store = Some(mode);
+    }
+
     /// Clear authentication settings (for logout)
     pub fn clear_auth(&mut self) {
         self.auth.username = None;
@@ -279,11 +316,50 @@ mod tests {
         config.set_username("someone");
         config.auth.default_workspace = Some("auth-ws".to_string());
         config.defaults.workspace = Some("legacy-ws".to_string());
+        config.set_credential_store(CredentialStoreMode::File);
 
         config.clear_auth();
 
         assert!(config.username().is_none());
         assert!(config.default_workspace().is_none());
+        assert_eq!(config.credential_store(), Some(CredentialStoreMode::File));
+    }
+
+    #[test]
+    fn test_credential_store_mode_serde_round_trip() {
+        let default_toml = toml::to_string(&Config::default()).unwrap();
+        assert!(!default_toml.contains("credential_store"));
+        let parsed: Config = toml::from_str(&default_toml).unwrap();
+        assert_eq!(parsed.credential_store(), None);
+
+        for mode in [
+            CredentialStoreMode::Auto,
+            CredentialStoreMode::Keyring,
+            CredentialStoreMode::File,
+        ] {
+            let mut config = Config::default();
+            config.set_credential_store(mode);
+            let serialized = toml::to_string(&config).unwrap();
+            let deserialized: Config = toml::from_str(&serialized).unwrap();
+            assert_eq!(deserialized.credential_store(), Some(mode));
+        }
+    }
+
+    #[test]
+    fn test_credential_store_mode_from_str() {
+        assert_eq!(
+            "auto".parse::<CredentialStoreMode>().unwrap(),
+            CredentialStoreMode::Auto
+        );
+        assert_eq!(
+            "KEYRING".parse::<CredentialStoreMode>().unwrap(),
+            CredentialStoreMode::Keyring
+        );
+        assert_eq!(
+            " File ".parse::<CredentialStoreMode>().unwrap(),
+            CredentialStoreMode::File
+        );
+        assert!("invalid".parse::<CredentialStoreMode>().is_err());
     }
 
     #[test]
